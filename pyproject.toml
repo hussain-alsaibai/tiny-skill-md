@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tiny-skill-md"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency SKILL.md parser, validator, and quality scorer for agent skill catalogs."
 readme = "README.md"
 license = {text = "MIT"}

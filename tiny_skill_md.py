@@ -55,15 +55,22 @@ from typing import Any
 # Constants & regexes
 # ---------------------------------------------------------------------------
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 MAX_NAME_LEN = 64
 MAX_DESC_LEN = 1024        # hard cap
 RECOMMENDED_DESC_LEN = 500  # soft cap; score deducts over this
 MAX_BODY_BYTES = 256_000
+MAX_COMPATIBILITY_LEN = 500  # the spec caps `compatibility` at 500 chars
 FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n(.*)\Z", re.DOTALL)
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-]+)?$")
+# The spec defines `metadata` only as "a map from string keys to string
+# values"; it puts no format constraint on the values. Its own example
+# writes `version: "1.0"`, which is not semver. Requiring semver for a
+# metadata version would impose a rule the spec never states -- the exact
+# bug class this tool was fixed for. So a dotted version is enough here.
+METADATA_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.\-]+)?$")
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +145,57 @@ def _strip_quotes(s: str) -> str:
     return s
 
 
+def _parse_block(lines: list[str]) -> Any:
+    """Interpret an indented frontmatter block as a sequence or a mapping.
+
+    The Agent Skills spec defines `metadata` as "a map from string keys to
+    string values". A skill carrying `metadata:` raised `bad_yaml` on the
+    first indented line until 2026-12-31, so the spec's own documented
+    example could not be parsed at all.
+
+    A block whose entries are all `- item` lines is a sequence; anything
+    else is a mapping. Mappings recurse, so a nested block becomes a nested
+    list or dict rather than a string.
+    """
+    content = [ln for ln in lines if ln.strip()]
+    if not content:
+        return ""
+
+    base_indent = min(len(ln) - len(ln.lstrip()) for ln in content)
+    stripped = [ln[base_indent:] for ln in content]
+
+    if all(s.strip() == "-" or s.strip().startswith("- ") for s in stripped):
+        items = []
+        for s in stripped:
+            item = s.strip()
+            items.append("" if item == "-" else _strip_quotes(item[2:].strip()))
+        return items
+
+    mapping: dict[str, Any] = {}
+    idx = 0
+    while idx < len(stripped):
+        line = stripped[idx]
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_\-]*)\s*:\s*(.*)$", line.strip())
+        if not m:
+            raise ValueError(f"cannot parse line: {line.strip()!r}")
+        key = m.group(1)
+        rest = m.group(2).strip()
+        if rest == "":
+            deeper: list[str] = []
+            idx += 1
+            while idx < len(stripped):
+                indent = len(stripped[idx]) - len(stripped[idx].lstrip())
+                if indent <= 0:
+                    break
+                deeper.append(stripped[idx])
+                idx += 1
+            mapping[key] = _parse_block(deeper) if deeper else ""
+            continue
+        mapping[key] = _strip_quotes(rest)
+        idx += 1
+    return mapping
+
+
 def _parse_frontmatter(text: str) -> tuple[dict[str, Any], list[Issue]]:
     issues: list[Issue] = []
     fm: dict[str, Any] = {}
@@ -184,21 +242,24 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any], list[Issue]]:
             fm[key] = value
             continue
 
-        # Empty value -> look for list on following lines
+        # Empty value -> an indented block follows. It may be a sequence or a
+        # nested mapping; the Agent Skills spec defines `metadata` as "a map
+        # from string keys to string values", so both shapes must parse.
         if rest == "":
-            items: list[str] = []
+            block: list[str] = []
             i += 1
             while i < n:
                 bl = lines[i]
-                m2 = re.match(r"^\s+-\s+(.*)$", bl)
-                if m2:
-                    items.append(_strip_quotes(m2.group(1)))
-                    i += 1
-                elif not bl.strip():
+                if re.match(r"^\s+", bl) or not bl.strip():
+                    block.append(bl)
                     i += 1
                 else:
                     break
-            fm[key] = items
+            value = _parse_block(block)
+            if isinstance(value, list):
+                fm[key] = value
+            else:
+                fm[key] = value
             continue
 
         # Inline list: [a, b, c]
@@ -243,7 +304,12 @@ def parse(text: str, path: str | None = None) -> SkillDoc:
         return doc
 
     fm_text, body = m.group(1), m.group(2)
-    fm, fm_issues = _parse_frontmatter(fm_text)
+    try:
+        fm, fm_issues = _parse_frontmatter(fm_text)
+    except ValueError as e:
+        # A malformed nested block must not crash the parser; report it the
+        # same way as any other frontmatter problem.
+        fm, fm_issues = {}, [Issue("error", "bad_yaml", str(e), line=1)]
     doc.frontmatter = fm
     doc.body = body.strip()
     doc.issues.extend(fm_issues)
@@ -321,6 +387,37 @@ def validate(doc: SkillDoc, *, max_desc_len: int = MAX_DESC_LEN) -> list[Issue]:
         doc.issues.append(Issue("error", "bad_tags_type",
                                 "'tags' must be a list of strings"))
 
+    # The six fields the Agent Skills spec defines, plus the OpenClaw
+    # extensions this tool also understands.
+    # https://agentskills.io/specification.md
+    for field in ("license", "compatibility", "allowed-tools"):
+        if field in fm and not isinstance(fm[field], str):
+            doc.issues.append(Issue(
+                "error", f"bad_{field.replace('-', '_')}_type",
+                f"'{field}' must be a string",
+            ))
+    compat = fm.get("compatibility")
+    if isinstance(compat, str) and len(compat) > MAX_COMPATIBILITY_LEN:
+        doc.issues.append(Issue(
+            "error", "compatibility_too_long",
+            f"'compatibility' is {len(compat)} chars; max {MAX_COMPATIBILITY_LEN}",
+        ))
+
+    # metadata: the spec defines it as "a map from string keys to string
+    # values". The official validator (skills-ref) coerces bare scalars to
+    # strings, so `count: 3` is accepted; only a nested structure is not.
+    meta = fm.get("metadata")
+    if meta is not None:
+        if not isinstance(meta, dict):
+            doc.issues.append(Issue("error", "bad_metadata_type", "'metadata' must be a mapping"))
+        else:
+            for mkey, mval in meta.items():
+                if not isinstance(mval, str):
+                    doc.issues.append(Issue(
+                        "error", "bad_metadata_value",
+                        f"'metadata.{mkey}' must be a string, got {type(mval).__name__}",
+                    ))
+
     # body sections — recommend a "## Steps" or numbered list
     body = doc.body
     if not body:
@@ -391,6 +488,37 @@ def render(doc: SkillDoc) -> str:
 # Quality score (heuristic)
 # ---------------------------------------------------------------------------
 
+def _version_value(fm: dict[str, Any]) -> str | None:
+    """Return a usable semver from a frontmatter map, if there is one.
+
+    The Agent Skills spec has no top-level `version` field; a skill carries
+    its version inside the `metadata` map instead. Accept both so a
+    spec-conformant skill and an OpenClaw-style skill score the same.
+    """
+    v = fm.get("version")
+    if isinstance(v, str) and SEMVER_RE.match(v):
+        return v
+    meta = fm.get("metadata")
+    if isinstance(meta, dict):
+        mv = meta.get("version")
+        if isinstance(mv, str) and METADATA_VERSION_RE.match(mv):
+            return mv
+    return None
+
+
+def _author_value(fm: dict[str, Any]) -> str | None:
+    """Return the author from a frontmatter map, top-level or in metadata."""
+    a = fm.get("author")
+    if isinstance(a, str) and a:
+        return a
+    meta = fm.get("metadata")
+    if isinstance(meta, dict):
+        ma = meta.get("author")
+        if isinstance(ma, str) and ma:
+            return ma
+    return None
+
+
 def score(doc: SkillDoc) -> dict[str, Any]:
     """Heuristic 0..100 quality score.
 
@@ -401,6 +529,22 @@ def score(doc: SkillDoc) -> dict[str, Any]:
       - version     (0..10): valid semver
       - body        (0..25): present + has steps + has verify
       - license/author (0..10): both present
+
+    The score is spec-aware. The Agent Skills spec has no `triggers`,
+    `tags`, `version` or `author` fields, so a strictly spec-conformant
+    skill used to score 45 / D: 35 of the 100 points were reachable only
+    through OpenClaw extensions the spec does not define. The spec's own
+    documented example was graded "poorly" by a tool that exists to help
+    people write spec-conformant skills.
+
+    To fix that, the same points are now reachable through the locations
+    the spec actually defines:
+
+      - `version` may live in `metadata.version` (the spec's metadata map).
+      - `author` may live in `metadata.author`.
+      - a description containing a "use when ..." clause earns trigger
+        credit, because the spec requires the description to say *when* to
+        use the skill rather than using a separate `triggers` field.
 
     Returns dict with score, components, grade (A/B/C/D/F).
     """
@@ -422,6 +566,13 @@ def score(doc: SkillDoc) -> dict[str, Any]:
         breakdown["triggers"] = min(15, 5 * len([t for t in trig if t]))
     else:
         breakdown["triggers"] = 0
+    # The spec has no `triggers` field: it folds the trigger into the
+    # description ("Use when ..."). Credit that phrasing so a strictly
+    # spec-conformant skill is not penalised for a field the spec omits.
+    if breakdown["triggers"] == 0 and re.search(
+        r"\buse\s+(?:this\s+skill\s+)?(?:when|for|if)\b", desc, re.IGNORECASE
+    ):
+        breakdown["triggers"] = 5
 
     # tags
     tags = fm.get("tags", [])
@@ -431,7 +582,7 @@ def score(doc: SkillDoc) -> dict[str, Any]:
         breakdown["tags"] = 0
 
     # version
-    breakdown["version"] = 10 if (isinstance(fm.get("version"), str) and SEMVER_RE.match(fm["version"])) else 0
+    breakdown["version"] = 10 if _version_value(fm) else 0
 
     # body
     body = doc.body or ""
@@ -451,7 +602,7 @@ def score(doc: SkillDoc) -> dict[str, Any]:
     breakdown["meta"] = 0
     if fm.get("license"):
         breakdown["meta"] += 5
-    if fm.get("author"):
+    if _author_value(fm):
         breakdown["meta"] += 5
 
     total = sum(breakdown.values())

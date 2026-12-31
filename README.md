@@ -6,9 +6,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](tiny_skill_md.py)
 [![Part of the tiny-* ecosystem](https://img.shields.io/badge/tiny--*-ecosystem-purple.svg)](#ecosystem)
-[![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)](tiny_skill_md.py)
+[![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)](tiny_skill_md.py)
 [![CI](https://github.com/hussain-alsaibai/tiny-skill-md/actions/workflows/ci.yml/badge.svg)](https://github.com/hussain-alsaibai/tiny-skill-md/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-18%2F18-brightgreen.svg)](tests/test_tiny_skill_md.py)
+[![Tests](https://img.shields.io/badge/tests-42%2F42-brightgreen.svg)](tests/test_tiny_skill_md.py)
 
 `tiny-skill-md` is a single-file, zero-dependency library for parsing
 **SKILL.md** files (Anthropic/Claude-style agent skill descriptions with
@@ -95,6 +95,29 @@ tags:                           # optional list
 ---
 ```
 
+### The Agent Skills spec fields
+
+The [Agent Skills spec](https://agentskills.io/specification.md) defines six
+fields. This parser accepts all of them:
+
+```yaml
+---
+name: my-skill
+description: Does a thing. Use when you need the thing.
+license: Apache-2.0
+compatibility: Requires Python 3.14+ and uv
+metadata:
+  author: example-org
+  version: "1.0"
+allowed-tools: Bash(git:*) Bash(jq:*) Read
+---
+```
+
+`metadata` is a **mapping** of string keys to string values, so it is parsed
+as one — including the nested form. Bare scalars are coerced to strings, the
+same way the official `skills-ref` validator does it (`count: 3` becomes
+`'3'`).
+
 The body is markdown. `## Steps` (or a numbered list) is recommended, as
 is at least one mention of **verify / test / check / validate / assert**.
 
@@ -111,6 +134,31 @@ is at least one mention of **verify / test / check / validate / assert**.
 
 Grades: A ≥ 90 · B ≥ 75 · C ≥ 60 · D ≥ 40 · F < 40.
 
+### The score is spec-aware
+
+The [Agent Skills spec](https://agentskills.io/specification.md) defines six
+fields: `name`, `description`, `license`, `compatibility`, `metadata` and
+`allowed-tools`. It has **no** `triggers`, `tags`, `version` or `author`.
+
+That used to mean a strictly spec-conformant skill was penalised by a tool
+whose job is helping people write spec-conformant skills: the spec's own
+worked example scored **45 / D**, because 35 of the 100 points were only
+reachable through fields the spec does not define.
+
+The same points are now reachable through the places the spec actually
+defines:
+
+- `version` may live in `metadata.version`. The spec's example writes
+  `version: "1.0"`, so a dotted version counts — requiring full semver there
+  would impose a rule the spec never states.
+- `author` may live in `metadata.author`.
+- a description containing a **"use when …"** clause earns trigger credit,
+  because that is how the spec expresses a trigger: there is no `triggers`
+  field to put it in.
+
+A skill written the OpenClaw way and the same skill written the spec way now
+score identically.
+
 ## 🧪 Validation error codes
 
 | Code | Severity | Meaning |
@@ -124,6 +172,12 @@ Grades: A ≥ 90 · B ≥ 75 · C ≥ 60 · D ≥ 40 · F < 40.
 | `description_head_long` | info | leading trigger phrase > 60 chars |
 | `bad_version` | warn | `version` is not semver |
 | `bad_triggers_type` | error | `triggers` is not a list |
+| `bad_license_type` | error | `license` is not a string |
+| `bad_compatibility_type` | error | `compatibility` is not a string |
+| `compatibility_too_long` | error | `compatibility` > 500 chars |
+| `bad_metadata_type` | error | `metadata` is not a mapping |
+| `bad_metadata_value` | error | a `metadata` value is not a string |
+| `bad_allowed_tools_type` | error | `allowed-tools` is not a string |
 | `no_steps_section` | info | body has no `## Steps` or numbered list |
 | `no_verify_step` | info | body has no verify/test/check keyword |
 
